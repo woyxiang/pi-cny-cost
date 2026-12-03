@@ -18,8 +18,9 @@
 | 上下文阶梯 | Qwen、GLM 的输入长度阶梯按整单输入 token 落档 |
 | 缓存分项 | Cache Hit / Miss / Write（含 1h TTL）各按各的单价；缓存写入限时免费的按 0 |
 | 汇率回退 | 无人民币价的模型（OpenRouter、订阅套餐等）按 pi 目录价（USD）× 实时汇率，状态栏附 `(汇率 x.xxxx)` |
-| 价格可更新 | 本机若存在 pi-cost-lens 的 `~/.pi/agent/model-pricing/pricing.json`，同名规则以文件为准 |
-| 开关 | `/cny on\|off` 切换显示，状态持久化到会话 |
+| 内置价格更新 | 自动抓取 DeepSeek、阿里云、Moonshot、智谱、Xiaomi 五个官方来源，每 24 小时按源刷新，无需其他插件 |
+| 离线兜底 | 自有缓存原子写入；单源失败保留旧价，缓存不可用时回退到内置种子规则 |
+| 开关与刷新 | `/cny on\|off` 切换显示，`/cny update` 立即刷新价格 |
 
 ## 安装
 
@@ -36,8 +37,15 @@ pi install git:github.com/woyxiang/pi-cny-cost
 
 ### 定价数据来源
 
-- **内置种子**：各厂商官方价格页（pi-cost-lens 抓取核验于 2026-12-02；Xiaomi MiMo 为 [mimo.mi.com](https://mimo.mi.com/docs/zh-CN/price/pay-as-you-go) 直查，页面更新于 2026-11-18）
-- **可选覆盖**：`~/.pi/agent/model-pricing/pricing.json`（pi-cost-lens 运行期间每日刷新，同名规则覆盖种子）
+扩展内置五个官方价格源的抓取与解析，不依赖 pi-cost-lens：
+
+- [DeepSeek](https://api-docs.deepseek.com/zh-cn/quick_start/pricing)：峰谷时段、缓存命中/未命中与输出价
+- [阿里云百炼](https://help.aliyun.com/zh/model-studio/billing-for-model-studio)：千问及千问开源版的北京地域价格、输入长度阶梯、思考/非思考与缓存分项
+- [Moonshot Kimi](https://platform.kimi.com/docs/pricing/chat)：输入、输出、缓存命中及 5 分钟/1 小时缓存写入价
+- [智谱 GLM](https://docs.bigmodel.cn/cn/guide/start/pricing)：文本与视觉模型、上下文阶梯及缓存分项
+- [Xiaomi MiMo](https://mimo.mi.com/docs/zh-CN/price/pay-as-you-go)：实时推理人民币价
+
+抓取结果保存在 `~/.pi/agent/cny-cost/pricing.json`。每个来源成功抓取后缓存 24 小时；扩展加载、会话开始和消息结束时会在后台检查更新，10 分钟内不会重复尝试。解析结果通过条数、厂商、币种和费率校验后才整组替换旧规则；网络失败或页面结构变化会保留该来源旧价，没有缓存时使用内置种子。缓存文件采用临时文件加重命名原子写入，并可同步其他 pi 会话写入的新价格。
 
 ### 已知限制
 
@@ -52,6 +60,7 @@ pi install git:github.com/woyxiang/pi-cny-cost
 |---|---|
 | `/cny` | 切换人民币显示 |
 | `/cny on` / `/cny off` | 显式开启 / 关闭 |
+| `/cny update` | 绕过 TTL 立即抓取五个官方价格源；失败来源保留旧价 |
 
 ## License
 

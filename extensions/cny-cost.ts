@@ -13,23 +13,22 @@ import * as path from "node:path";
  *      → 回退到 pi 目录价（USD）× 汇率。
  *
  * 定价数据来源：
- *   - 内置种子：各厂商官方价格页（由 pi-cost-lens 抓取核验于 2026-12-02）
- *   - Xiaomi MiMo：官方定价页直查 https://mimo.mi.com/docs/zh-CN/price/pay-as-you-go
- *     （人民币价，页面更新于 2026-11-18；pi-cost-lens 未收录该厂商）
- *   - ~/.pi/agent/model-pricing/pricing.json：若存在（pi-cost-lens 运行期间每日刷新），
- *     同名规则以文件为准，便于价格变动后自动更新。
+ *   - 内置种子：DeepSeek、Qwen、Kimi、GLM、Xiaomi MiMo 官方人民币价格；
+ *   - 内置抓取：后台每 24 小时按来源刷新官方价格页，也可执行 /cny update 立即刷新；
+ *   - 自有缓存：~/.pi/agent/cny-cost/pricing.json，抓取失败保留旧规则，离线时使用种子规则。
  *
  * 已知限制：
- *   - DeepSeek 峰谷窗口按工作日判定，中国法定节假日暂视为工作日
- *     （与 pi-cost-lens 未维护 holidays.json 时的行为一致）；
+ *   - DeepSeek 峰谷窗口按工作日判定，中国法定节假日暂视为工作日；
  *   - 阶梯档位的 thinking 约束用 reasoning>0 近似判断。
  */
 
 const FALLBACK_RATE = 7.25;
 const RATE_API = "https://open.er-api.com/v6/latest/USD";
 const REFRESH_INTERVAL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const PRICE_TTL_MS = 24 * 60 * 60 * 1000;
+const PRICE_THROTTLE_MS = 10 * 60 * 1000;
 const STATE_ENTRY_TYPE = "cny-cost:state"; // session entry for persisting the toggle
-const PRICING_FILE = path.join(os.homedir(), ".pi", "agent", "model-pricing", "pricing.json");
+const PRICE_CACHE_FILE = path.join(os.homedir(), ".pi", "agent", "cny-cost", "pricing.json");
 
 // ========================= 定价规则类型 =========================
 
@@ -73,6 +72,40 @@ interface PricingRule {
   variants: Variant[];
 }
 
+interface CachedPriceSource {
+  id: string;
+  provider: string;
+  url: string;
+  status: "pending" | "ok" | "error";
+  lastAttemptAt?: string;
+  lastSuccessAt?: string;
+  error?: string;
+  rules: PricingRule[];
+}
+
+interface PriceCacheFile {
+  schemaVersion: 1;
+  ttlHours: 24;
+  sources: CachedPriceSource[];
+}
+
+interface PriceSourceDefinition {
+  id: string;
+  provider: string;
+  url: string;
+  minRules: number;
+  parse: (text: string) => PricingRule[];
+}
+
+export interface PriceRefreshResult {
+  attempted: number;
+  updated: number;
+  failed: number;
+  skipped: number;
+  rules: number;
+  errors: string[];
+}
+
 interface UsageLike {
   input?: number;
   output?: number;
@@ -94,8 +127,8 @@ const RESET = "\x1b[0m";
 
 // ========================= 官方人民币定价规则 =========================
 
-// 内置种子规则（生成自 ~/.pi/agent/model-pricing/pricing.json 中全部 currency=CNY 的规则）
-const SEED_CNY_RULES: PricingRule[] = [
+// 内置种子规则：首次使用、离线和官方页面暂时不可用时的兜底价格
+export const SEED_CNY_RULES: PricingRule[] = [
   {"provider": "deepseek", "model": "deepseek-flash", "currency": "CNY", "aliases": ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"], "variants": [{"when": {"time": [{"tz": "Asia/Shanghai", "weekdays": [1, 2, 3, 4, 5], "from": "09:00", "to": "12:00", "holidays": true}, {"tz": "Asia/Shanghai", "weekdays": [1, 2, 3, 4, 5], "from": "14:00", "to": "18:00", "holidays": true}]}, "tiers": [{"rates": {"cacheRead": 0.04, "input": 2, "output": 8, "cacheWrite": 0}}]}, {"tiers": [{"rates": {"cacheRead": 0.02, "input": 1, "output": 4, "cacheWrite": 0}}]}]},
   {"provider": "deepseek", "model": "deepseek-v4-pro", "currency": "CNY", "aliases": ["deepseek-v4-flash", "deepseek-v4-flash-vision-exp"], "variants": [{"when": {"time": [{"tz": "Asia/Shanghai", "weekdays": [1, 2, 3, 4, 5], "from": "09:00", "to": "12:00", "holidays": true}, {"tz": "Asia/Shanghai", "weekdays": [1, 2, 3, 4, 5], "from": "14:00", "to": "18:00", "holidays": true}]}, "tiers": [{"rates": {"cacheRead": 0.3, "input": 9, "output": 27, "cacheWrite": 0}}]}, {"tiers": [{"rates": {"cacheRead": 0.15, "input": 4.5, "output": 13.5, "cacheWrite": 0}}]}]},
   {"provider": "qwen", "model": "qwen4-max", "currency": "CNY", "variants": [{"tiers": [{"when": {"inputTokensAtMost": 1000000}, "rates": {"input": 10, "output": 30}}]}]},
@@ -163,34 +196,448 @@ const SEED_CNY_RULES: PricingRule[] = [
   {"provider": "xiaomi", "model": "mimo-v2.6-pro-ultraspeed", "currency": "CNY", "variants": [{"tiers": [{"rates": {"input": 30, "output": 60, "cacheRead": 0.25, "cacheWrite": 0}}]}]},
 ];
 
+// ========================= 官方价格页解析 =========================
+
+function decodeEntities(text: string): string {
+  return text
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&amp;/gi, "&")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/&#(\d+);/g, (_m, n) => String.fromCodePoint(Number(n)))
+    .replace(/&#x([0-9a-f]+);/gi, (_m, n) => String.fromCodePoint(parseInt(n, 16)));
+}
+
+/** 提取单元格文本；先保护文档中的字面量 \<，避免剥标签时误伤档位。 */
+export function cellText(html: string): string {
+  const escapedLt = "\uE000";
+  const text = html
+    .replace(/\\</g, escapedLt)
+    .replace(/<[^>]*>/g, " ")
+    .replace(escapedLt, "<");
+  return decodeEntities(text).replace(/\s+/g, " ").trim();
+}
+
+function cleanMarkdownCell(raw: string): string {
+  return cellText(raw)
+    .replace(/\\([\[\]<>])/g, "$1")
+    .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+    .replace(/[*`]/g, "")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+/** 解析元/百万 Token 单价；不支持返回 null，免费返回 0，促销返回折后价。 */
+export function priceCell(raw: string): number | null {
+  const text = cleanMarkdownCell(raw);
+  if (!text || text.includes("不支持") || text.includes("$")) return null;
+  if (text.includes("限时免费") || /^免费$/.test(text)) return 0;
+  const promo = text.match(/原价\s*(\d+(?:\.\d+)?)\s*元\s*[（(]\s*限时\s*(\d+(?:\.\d+)?)\s*折\s*[）)]/);
+  if (promo) return Number(promo[1]) * Number(promo[2]) / 10;
+  if (/(?:\/|每)\s*(?:小时|页|张|分钟|次|百万字符)/.test(text)) return null;
+  const match = text.match(/^(?:[¥￥]\s*)?(\d+(?:\.\d+)?)\s*(?:元)?(?:\s*\/\s*(?:M?Tok|百万\s*Tokens?))?$/i);
+  return match ? Number(match[1]) : null;
+}
+
+interface HtmlTableGrid {
+  headers: string[][];
+  rows: string[][];
+}
+
+function spanAttr(attrs: string, name: string): number {
+  const re = new RegExp(`${name}\\s*=\\s*(?:\\{\\s*(\\d+)\\s*\\}|["']?\\s*(\\d+))`, "i");
+  const match = attrs.match(re);
+  return Math.max(1, Number(match?.[1] ?? match?.[2] ?? 1));
+}
+
+function parseHtmlRows(html: string): string[][] {
+  const result: string[][] = [];
+  let spans = new Map<number, { text: string; remaining: number }>();
+  for (const tr of html.matchAll(/<tr\b[^>]*>([\s\S]*?)<\/tr>/gi)) {
+    const row: string[] = [];
+    const nextSpans = new Map<number, { text: string; remaining: number }>();
+    for (const [column, span] of spans) {
+      row[column] = span.text; // 占位列已填值，后续单元格必须跳过
+      if (span.remaining > 1) nextSpans.set(column, { text: span.text, remaining: span.remaining - 1 });
+    }
+    for (const cell of tr[1].matchAll(/<t[dh]\b([^>]*)>([\s\S]*?)<\/t[dh]>/gi)) {
+      let column = 0;
+      while (row[column] !== undefined) column++;
+      const text = cellText(cell[2]);
+      const colSpan = spanAttr(cell[1], "colspan");
+      const rowSpan = spanAttr(cell[1], "rowspan");
+      for (let offset = 0; offset < colSpan; offset++) {
+        row[column + offset] = text;
+        if (rowSpan > 1) nextSpans.set(column + offset, { text, remaining: rowSpan - 1 });
+      }
+      column += colSpan;
+    }
+    result.push(row);
+    spans = nextSpans;
+  }
+  return result;
+}
+
+/** HTML 表格转规则网格，thead/tbody 分建并填充 rowSpan/colSpan。 */
+export function htmlTableGrid(table: string): HtmlTableGrid {
+  const thead = table.match(/<thead\b[^>]*>([\s\S]*?)<\/thead>/i);
+  const tbody = table.match(/<tbody\b[^>]*>([\s\S]*?)<\/tbody>/i);
+  if (thead) {
+    const bodyHtml = tbody ? tbody[1] : table.replace(thead[0], "");
+    return { headers: parseHtmlRows(thead[1]), rows: parseHtmlRows(bodyHtml) };
+  }
+  const rows = parseHtmlRows(tbody ? tbody[1] : table);
+  return { headers: rows.slice(0, 1), rows: rows.slice(1) };
+}
+
+/** 多行表头按列纵向合并，相邻重复标题只保留一次。 */
+export function headerTitles(headers: string[][]): string[] {
+  const width = Math.max(0, ...headers.map((row) => row.length));
+  const titles: string[] = [];
+  for (let column = 0; column < width; column++) {
+    const parts: string[] = [];
+    for (const row of headers) {
+      const value = (row[column] ?? "").trim();
+      if (value && parts[parts.length - 1] !== value) parts.push(value);
+    }
+    titles.push(parts.join(" "));
+  }
+  return titles;
+}
+
+interface MarkdownTable {
+  index: number;
+  headers: string[];
+  rows: string[][];
+}
+
+function splitMarkdownRow(line: string): string[] {
+  return line.trim().replace(/^\|/, "").replace(/\|$/, "").split("|").map(cleanMarkdownCell);
+}
+
+function markdownTables(text: string): MarkdownTable[] {
+  const tables: MarkdownTable[] = [];
+  const lines = text.split(/\r?\n/);
+  const offsets: number[] = [];
+  let offset = 0;
+  for (const line of lines) {
+    offsets.push(offset);
+    offset += line.length + 1;
+  }
+  for (let i = 0; i < lines.length;) {
+    if (!/^\s*(?:>\s?)?\|/.test(lines[i])) {
+      i++;
+      continue;
+    }
+    const start = i;
+    const block: string[] = [];
+    while (i < lines.length && /^\s*(?:>\s?)?\|/.test(lines[i])) {
+      block.push(lines[i].replace(/^\s*>\s?/, ""));
+      i++;
+    }
+    if (block.length < 2) continue;
+    const separator = splitMarkdownRow(block[1]);
+    if (!separator.every((cell) => /^:?-+:?$/.test(cell.replace(/\s/g, "")))) continue;
+    tables.push({
+      index: offsets[start],
+      headers: splitMarkdownRow(block[0]),
+      rows: block.slice(2).map(splitMarkdownRow),
+    });
+  }
+  return tables;
+}
+
+function flatRule(provider: string, model: string, rates: Rates): PricingRule {
+  return { provider, model, currency: "CNY", variants: [{ tiers: [{ rates }] }] };
+}
+
+export function parseDeepseek(html: string): PricingRule[] {
+  const table = html.match(/<table\b[^>]*>[\s\S]*?<\/table>/i)?.[0];
+  if (!table) return [];
+  const grid = htmlTableGrid(table);
+  const models = headerTitles(grid.headers).map((title) => title.match(/^(deepseek-[\w.-]+)/i)?.[1]?.toLowerCase()).filter((model): model is string => Boolean(model));
+  if (models.length < 2) return [];
+  const offpeak: Rates[] = models.map(() => ({}));
+  const peak: Rates[] = models.map(() => ({}));
+  for (const row of grid.rows) {
+    const joined = row.join(" ");
+    const period = joined.includes("空闲时段") ? offpeak : joined.includes("高峰时段") ? peak : null;
+    if (!period) continue;
+    const key = joined.includes("缓存命中") ? "cacheRead" : joined.includes("缓存未命中") ? "input" : joined.includes("百万tokens输出") ? "output" : null;
+    if (!key) continue;
+    const prices = row.slice(-models.length).map(priceCell);
+    prices.forEach((price, index) => {
+      if (price !== null) period[index][key] = price;
+    });
+  }
+  const ranges = [...html.matchAll(/(\d{1,2}:\d{2})\s*-\s*(\d{1,2}:\d{2})/g)].map((match) => {
+    const normalize = (value: string) => value.replace(/^\d{1,2}/, (hour) => hour.padStart(2, "0"));
+    return { from: normalize(match[1]), to: normalize(match[2]) };
+  });
+  const windows = (ranges.length > 0 ? ranges : [{ from: "09:00", to: "12:00" }, { from: "14:00", to: "18:00" }])
+    .map((range) => ({ tz: "Asia/Shanghai", weekdays: [1, 2, 3, 4, 5], ...range, holidays: true }));
+  const rules: PricingRule[] = [];
+  models.forEach((model, index) => {
+    if (offpeak[index].input === undefined || offpeak[index].output === undefined || offpeak[index].cacheRead === undefined) return;
+    if (peak[index].input === undefined || peak[index].output === undefined || peak[index].cacheRead === undefined) return;
+    rules.push({
+      provider: "deepseek",
+      model: model!,
+      currency: "CNY",
+      variants: [
+        { when: { time: windows }, tiers: [{ rates: { ...peak[index], cacheWrite: 0 } }] },
+        { tiers: [{ rates: { ...offpeak[index], cacheWrite: 0 } }] },
+      ],
+    });
+  });
+  return rules;
+}
+
+export function parseMimo(html: string): PricingRule[] {
+  const table = html.match(/<table\b[^>]*>[\s\S]*?<\/table>/i)?.[0];
+  if (!table) return [];
+  const rules: PricingRule[] = [];
+  for (const row of htmlTableGrid(table).rows) {
+    if (row.join(" ").includes("批量推理")) continue;
+    const model = cleanMarkdownCell(row[1] ?? "").match(/^(mimo-[\w.-]+)/i)?.[1]?.toLowerCase();
+    if (!model) continue;
+    const cacheRead = priceCell(row[2] ?? "");
+    const input = priceCell(row[3] ?? "");
+    const output = priceCell(row[4] ?? "");
+    if (cacheRead === null || input === null || output === null) continue; // 美元表在此自然排除
+    rules.push(flatRule("xiaomi", model, { cacheRead, input, output, cacheWrite: 0 }));
+  }
+  return rules;
+}
+
+function scaledTokens(value: string, unit?: string): number {
+  return Number(value) * (unit?.toUpperCase() === "M" ? 1e6 : unit?.toUpperCase() === "K" ? 1e3 : 1);
+}
+
+function zhipuTierWhen(raw: string): TierWhen | undefined {
+  const text = cleanMarkdownCell(raw);
+  const range = text.match(/\[\s*(\d+(?:\.\d+)?)([KM]?)\s*,\s*(\d+(?:\.\d+)?)([KM]?)\s*\)/i);
+  if (range) {
+    const lower = scaledTokens(range[1], range[2]);
+    const upper = scaledTokens(range[3], range[4]);
+    return { ...(lower > 0 ? { inputTokensAbove: lower - 1 } : {}), inputTokensAtMost: upper - 1 };
+  }
+  const above = text.match(/≥\s*(\d+(?:\.\d+)?)([KM]?)/i);
+  return above ? { inputTokensAbove: scaledTokens(above[1], above[2]) - 1 } : undefined;
+}
+
+function hasContextTier(tier: Tier): boolean {
+  return tier.when?.inputTokensAbove !== undefined || tier.when?.inputTokensAtMost !== undefined;
+}
+
+function tiersToRules(provider: string, candidates: Array<{ model: string; tier: Tier }>): PricingRule[] {
+  const byModel = new Map<string, Tier[]>();
+  for (const candidate of candidates) {
+    const list = byModel.get(candidate.model) ?? [];
+    list.push(candidate.tier);
+    byModel.set(candidate.model, list);
+  }
+  const rules: PricingRule[] = [];
+  for (const [model, allTiers] of byModel) {
+    const preferTiered = allTiers.some(hasContextTier);
+    const seen = new Set<string>();
+    const tiers = allTiers.filter((tier) => {
+      if (preferTiered && !hasContextTier(tier)) return false;
+      const key = JSON.stringify(tier.when ?? {});
+      if (seen.has(key)) return false;
+      seen.add(key);
+      return true;
+    });
+    if (tiers.length > 0) rules.push({ provider, model, currency: "CNY", variants: [{ tiers }] });
+  }
+  return rules;
+}
+
+export function parseZhipu(markdown: string): PricingRule[] {
+  const candidates: Array<{ model: string; tier: Tier }> = [];
+  for (const table of markdownTables(markdown)) {
+    const headers = table.headers.map((header) => header.replace(/\s/g, ""));
+    if (!headers.some((header) => header.includes("输入单价（元/百万Tokens）"))) continue;
+    const modelColumn = headers.findIndex((header) => header.includes("模型名称"));
+    const tierColumn = headers.findIndex((header) => header === "上下文");
+    const inputColumn = headers.findIndex((header) => header.includes("输入单价"));
+    const outputColumn = headers.findIndex((header) => header.includes("输出单价"));
+    const cacheWriteColumn = headers.findIndex((header) => header.includes("缓存存储"));
+    const cacheReadColumn = headers.findIndex((header) => header.includes("缓存命中"));
+    for (const row of table.rows) {
+      const model = (row[modelColumn] ?? "").match(/^(glm[a-z0-9._-]*)/i)?.[1]?.toLowerCase();
+      const input = priceCell(row[inputColumn] ?? "");
+      const output = priceCell(row[outputColumn] ?? "");
+      if (!model || input === null || output === null) continue;
+      const cacheWrite = priceCell(row[cacheWriteColumn] ?? "");
+      const cacheRead = priceCell(row[cacheReadColumn] ?? "");
+      const rates: Rates = { input, output };
+      if (cacheWrite !== null) rates.cacheWrite = cacheWrite;
+      if (cacheRead !== null) rates.cacheRead = cacheRead;
+      candidates.push({ model, tier: { when: zhipuTierWhen(row[tierColumn] ?? ""), rates } });
+    }
+  }
+  return tiersToRules("zai", candidates);
+}
+
+export function parseKimi(html: string): PricingRule[] {
+  const rules: PricingRule[] = [];
+  const seen = new Set<string>();
+  const pattern = /(kimi-[\w.-]+)`[^`]{0,20},((?:`¥[^`]*`,?)+)/g;
+  for (const match of html.matchAll(pattern)) {
+    const model = match[1].toLowerCase();
+    if (seen.has(model)) continue;
+    const prices = [...match[2].matchAll(/`¥([^`]*)`/g)].map((price) => priceCell(`¥${price[1]}`));
+    if (![3, 4, 5].includes(prices.length) || prices.some((price) => price === null)) continue;
+    const values = prices as number[];
+    const rates: Rates = { input: values[0], output: values[1], cacheRead: values[2] };
+    if (values.length >= 4) rates.cacheWrite = values[3];
+    if (values.length === 5) rates.cacheWrite1h = values[4];
+    rules.push(flatRule("moonshot", model, rates));
+    seen.add(model);
+  }
+  return rules;
+}
+
+function normalizeHeader(header: string): string {
+  return header.replace(/\s/g, "").replace(/（/g, "(").replace(/）/g, ")").toLowerCase();
+}
+
+/** undefined=平铺，null=无法识别的档位（该行应跳过）。 */
+function aliyunTierWhen(raw: string): TierWhen | null | undefined {
+  const text = cleanMarkdownCell(raw).replace(/\s/g, "");
+  if (!text || text.includes("无阶梯计价")) return undefined;
+  const match = text.match(/^(?:0|(\d+(?:\.\d+)?)([KM]))<Token≤(\d+(?:\.\d+)?)([KM])$/i);
+  if (!match) return null;
+  return {
+    ...(match[1] ? { inputTokensAbove: scaledTokens(match[1], match[2]) } : {}),
+    inputTokensAtMost: scaledTokens(match[3], match[4]),
+  };
+}
+
+export function parseAliyun(markdown: string): PricingRule[] {
+  const candidates: Array<{ model: string; tier: Tier }> = [];
+  const sections = markdown.split(/^(?=## )/m).filter((section) => /^## 文本生成-千问(?:-开源版)?\s/.test(section));
+  for (const section of sections) {
+    const foreignTabs = [...section.matchAll(/<Tab\b[^>]*title="([^"]+)"[^>]*>[\s\S]*?<\/Tab>/gi)]
+      .filter((match) => !match[1].includes("华北2（北京）"))
+      .map((match) => ({ start: match.index ?? 0, end: (match.index ?? 0) + match[0].length }));
+    const tables = [
+      ...[...section.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/gi)].map((match) => ({ index: match.index ?? 0, grid: htmlTableGrid(match[0]) })),
+      ...markdownTables(section).map((table) => ({ index: table.index, grid: { headers: [table.headers], rows: table.rows } })),
+    ].filter((table) => !foreignTabs.some((tab) => table.index >= tab.start && table.index < tab.end))
+      .sort((a, b) => a.index - b.index);
+    for (const table of tables) {
+      const titles = headerTitles(table.grid.headers);
+      const headers = titles.map(normalizeHeader);
+      const modelColumn = headers.findIndex((header) => header.includes("模型id") || header.includes("模型名称"));
+      const tierColumn = headers.findIndex((header) => header.includes("输入token") && !header.includes("输入单价"));
+      const modeColumn = headers.findIndex((header) => header === "模式");
+      const inputColumn = headers.findIndex((header) => header.includes("输入单价") && !header.includes("缓存") && header.includes("每百万token"));
+      const cacheReadColumn = headers.findIndex((header) => header.includes("缓存命中") && header.includes("输入单价") && header.includes("每百万token"));
+      const outputColumns = headers.map((header, index) => header.includes("输出单价") && header.includes("每百万token") ? index : -1).filter((index) => index >= 0);
+      if (modelColumn < 0 || inputColumn < 0) continue;
+      for (const row of table.grid.rows) {
+        const model = cleanMarkdownCell(row[modelColumn] ?? "").match(/^(qwen[a-z0-9._-]*)/i)?.[1]?.toLowerCase();
+        if (!model) continue;
+        const input = priceCell(row[inputColumn] ?? "");
+        if (input === null) continue;
+        const tierWhen = tierColumn >= 0 ? aliyunTierWhen(row[tierColumn] ?? "") : undefined;
+        if (tierWhen === null) continue;
+        const cacheRead = cacheReadColumn >= 0 ? priceCell(row[cacheReadColumn] ?? "") : null;
+        const mode = modeColumn >= 0 ? cleanMarkdownCell(row[modeColumn] ?? "") : "";
+        const modeThinking = mode.includes("仅非思考") ? false : mode.includes("仅思考") ? true : undefined;
+        const outputs = outputColumns.map((column) => priceCell(row[column] ?? ""));
+        if (outputs.some((output) => output === null)) continue;
+        const add = (output: number | undefined, thinking: boolean | undefined) => {
+          const when: TierWhen = { ...(tierWhen ?? {}) };
+          if (thinking !== undefined) when.thinking = thinking;
+          const rates: Rates = { input };
+          if (output !== undefined) rates.output = output;
+          if (cacheRead !== null) rates.cacheRead = cacheRead;
+          candidates.push({ model, tier: { when: Object.keys(when).length > 0 ? when : undefined, rates } });
+        };
+        if (outputs.length >= 2) {
+          add(outputs[0]!, false); // 双输出列固定为非思考在前、思考在后
+          add(outputs[1]!, true);
+        } else {
+          add(outputs[0]!, modeThinking);
+        }
+      }
+    }
+  }
+  return tiersToRules("qwen", candidates);
+}
+
+const PRICE_SOURCES: PriceSourceDefinition[] = [
+  { id: "deepseek", provider: "deepseek", url: "https://api-docs.deepseek.com/zh-cn/quick_start/pricing", minRules: 2, parse: parseDeepseek },
+  { id: "qwen", provider: "qwen", url: "https://help.aliyun.com/zh/model-studio/billing-for-model-studio.md", minRules: 15, parse: parseAliyun },
+  { id: "moonshot", provider: "moonshot", url: "https://platform.kimi.com/docs/pricing/chat", minRules: 3, parse: parseKimi },
+  { id: "zai", provider: "zai", url: "https://docs.bigmodel.cn/cn/guide/start/pricing.md", minRules: 3, parse: parseZhipu },
+  { id: "xiaomi", provider: "xiaomi", url: "https://mimo.mi.com/docs/zh-CN/price/pay-as-you-go", minRules: 2, parse: parseMimo },
+];
+
 let fileRules: PricingRule[] = [];
+let cacheSources: CachedPriceSource[] = [];
 let fileMtimeMs = Number.NaN;
+let lastPriceRefreshAttempt = 0;
+let priceRefreshInFlight: Promise<PriceRefreshResult> | null = null;
+let priceRefreshInFlightForced = false;
 let rulesByKey = new Map<string, PricingRule>();
 let rulesByAlias = new Map<string, PricingRule>();
 
 function rebuildRuleIndex(): void {
   rulesByKey = new Map();
-  for (const r of [...SEED_CNY_RULES, ...fileRules]) {
-    if (r.currency !== "CNY") continue;
-    rulesByKey.set(`${r.provider}/${r.model}`, r); // 文件规则覆盖同名种子规则
+  for (const rule of SEED_CNY_RULES) {
+    if (rule.currency === "CNY") rulesByKey.set(`${rule.provider}/${rule.model}`, rule);
+  }
+  for (const rule of fileRules) {
+    if (rule.currency !== "CNY") continue;
+    const key = `${rule.provider}/${rule.model}`;
+    const seed = SEED_CNY_RULES.find((candidate) => `${candidate.provider}/${candidate.model}` === key);
+    const aliases = (!rule.aliases || rule.aliases.length === 0) && seed?.aliases ? seed.aliases : rule.aliases;
+    rulesByKey.set(key, aliases ? { ...rule, aliases } : rule); // 抓取规则覆盖种子，但承接种子别名
   }
   rulesByAlias = new Map();
-  for (const r of rulesByKey.values()) {
-    for (const alias of r.aliases ?? []) {
-      const key = `${r.provider}/${alias}`; // 别名只在同 provider 内生效，避免跨厂商误配
-      if (!rulesByAlias.has(key)) rulesByAlias.set(key, r);
+  for (const rule of rulesByKey.values()) {
+    for (const alias of rule.aliases ?? []) {
+      const key = `${rule.provider}/${alias}`; // 别名只在同 provider 内生效，避免跨厂商误配
+      if (!rulesByAlias.has(key)) rulesByAlias.set(key, rule);
     }
   }
 }
 
-/** 按 mtime 增量加载 pi-cost-lens 的 pricing.json（存在且 schemaVersion=1 时覆盖种子同名规则）。 */
-function refreshPricingFile(): void {
+function validateRules(rules: PricingRule[], source: PriceSourceDefinition, minRules = source.minRules): void {
+  if (!Array.isArray(rules) || rules.length < minRules) {
+    throw new Error(`${source.id} 仅解析出 ${Array.isArray(rules) ? rules.length : 0} 条规则（至少 ${minRules} 条）`);
+  }
+  for (const rule of rules) {
+    if (rule.provider !== source.provider || rule.currency !== "CNY" || !rule.model || !Array.isArray(rule.variants) || rule.variants.length === 0) {
+      throw new Error(`${source.id} 解析出无效规则 ${rule.provider}/${rule.model}`);
+    }
+    for (const variant of rule.variants) {
+      if (!Array.isArray(variant.tiers) || variant.tiers.length === 0) throw new Error(`${source.id}/${rule.model} 缺少价格档位`);
+      for (const tier of variant.tiers) {
+        const rates = Object.entries(tier.rates ?? {});
+        if (rates.length === 0 || rates.some(([, value]) => typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > 1000)) {
+          throw new Error(`${source.id}/${rule.model} 含无效费率`);
+        }
+      }
+    }
+  }
+}
+
+/** 按 mtime 增量加载自有缓存，便于同步其他 pi 会话写入的新价格。 */
+function syncPriceCache(): void {
   let mtime: number;
   try {
-    mtime = fs.statSync(PRICING_FILE).mtimeMs;
+    mtime = fs.statSync(PRICE_CACHE_FILE).mtimeMs;
   } catch {
-    if (fileRules.length > 0) {
+    if (fileRules.length > 0 || cacheSources.length > 0) {
       fileRules = [];
+      cacheSources = [];
       rebuildRuleIndex();
     }
     fileMtimeMs = Number.NaN;
@@ -199,15 +646,141 @@ function refreshPricingFile(): void {
   if (mtime === fileMtimeMs) return;
   fileMtimeMs = mtime;
   try {
-    const data = JSON.parse(fs.readFileSync(PRICING_FILE, "utf8")) as {
-      schemaVersion?: number;
-      rules?: PricingRule[];
-    };
-    fileRules = data.schemaVersion === 1 && Array.isArray(data.rules) ? data.rules : [];
+    const data = JSON.parse(fs.readFileSync(PRICE_CACHE_FILE, "utf8")) as Partial<PriceCacheFile>;
+    if (data.schemaVersion !== 1 || !Array.isArray(data.sources)) throw new Error("缓存 schema 无效");
+    const loaded: CachedPriceSource[] = [];
+    for (const definition of PRICE_SOURCES) {
+      const raw = data.sources.find((source) => source?.id === definition.id);
+      if (!raw) continue;
+      const rules = Array.isArray(raw.rules) ? raw.rules : [];
+      validateRules(rules, definition, 0);
+      loaded.push({
+        id: definition.id,
+        provider: definition.provider,
+        url: definition.url,
+        status: raw.status === "ok" || raw.status === "error" ? raw.status : "pending",
+        ...(typeof raw.lastAttemptAt === "string" ? { lastAttemptAt: raw.lastAttemptAt } : {}),
+        ...(typeof raw.lastSuccessAt === "string" ? { lastSuccessAt: raw.lastSuccessAt } : {}),
+        ...(typeof raw.error === "string" ? { error: raw.error } : {}),
+        rules,
+      });
+    }
+    cacheSources = loaded;
+    fileRules = cacheSources.flatMap((source) => source.rules);
   } catch {
-    fileRules = []; // 文件可能正被写入，等下次 mtime 变化再试
+    cacheSources = [];
+    fileRules = []; // 损坏缓存不覆盖种子；下次成功刷新会原子替换文件
   }
   rebuildRuleIndex();
+}
+
+function writePriceCache(): void {
+  const directory = path.dirname(PRICE_CACHE_FILE);
+  fs.mkdirSync(directory, { recursive: true });
+  const temporary = `${PRICE_CACHE_FILE}.${process.pid}.${Date.now()}.tmp`;
+  const data: PriceCacheFile = { schemaVersion: 1, ttlHours: 24, sources: cacheSources };
+  try {
+    fs.writeFileSync(temporary, `${JSON.stringify(data, null, 2)}\n`, "utf8");
+    fs.renameSync(temporary, PRICE_CACHE_FILE);
+    fileMtimeMs = fs.statSync(PRICE_CACHE_FILE).mtimeMs;
+  } finally {
+    try { fs.unlinkSync(temporary); } catch { /* rename 后临时文件已不存在 */ }
+  }
+}
+
+async function fetchText(url: string): Promise<string> {
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 20_000);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: { "user-agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131.0 Safari/537.36" },
+    });
+    if (!response.ok) throw new Error(`HTTP ${response.status}`);
+    return await response.text();
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function emptyRefreshResult(skipped = 0): PriceRefreshResult {
+  return { attempted: 0, updated: 0, failed: 0, skipped, rules: fileRules.length, errors: [] };
+}
+
+async function doRefreshPrices(force: boolean): Promise<PriceRefreshResult> {
+  syncPriceCache();
+  const result = emptyRefreshResult();
+  const now = Date.now();
+  for (const definition of PRICE_SOURCES) {
+    let state = cacheSources.find((source) => source.id === definition.id);
+    if (!state) {
+      state = { id: definition.id, provider: definition.provider, url: definition.url, status: "pending", rules: [] };
+      cacheSources.push(state);
+    }
+    const successAt = Date.parse(state.lastSuccessAt ?? "");
+    const attemptAt = Date.parse(state.lastAttemptAt ?? "");
+    if (!force && Number.isFinite(successAt) && now - successAt < PRICE_TTL_MS) {
+      result.skipped++;
+      continue;
+    }
+    if (!force && state.status === "error" && Number.isFinite(attemptAt) && now - attemptAt < PRICE_THROTTLE_MS) {
+      result.skipped++;
+      continue;
+    }
+    result.attempted++;
+    state.lastAttemptAt = new Date(now).toISOString();
+    try {
+      const text = await fetchText(definition.url);
+      const rules = definition.parse(text);
+      validateRules(rules, definition);
+      state.rules = rules; // 只有整组校验通过才替换旧规则
+      state.status = "ok";
+      state.lastSuccessAt = new Date().toISOString();
+      delete state.error;
+      result.updated++;
+    } catch (error) {
+      state.status = "error"; // 保留 state.rules，离线或页面变动时继续使用旧缓存
+      state.error = error instanceof Error ? error.message : String(error);
+      result.failed++;
+      result.errors.push(`${definition.id}: ${state.error}`);
+    }
+  }
+  if (result.attempted > 0) {
+    fileRules = cacheSources.flatMap((source) => source.rules);
+    writePriceCache();
+    rebuildRuleIndex();
+  }
+  result.rules = fileRules.length;
+  return result;
+}
+
+/** 后台刷新五源价格；force 同时绕过全局节流、逐源 TTL 和失败冷却。 */
+export function refreshPrices(force = false): Promise<PriceRefreshResult> {
+  if (priceRefreshInFlight) {
+    if (force && !priceRefreshInFlightForced) {
+      return priceRefreshInFlight.catch(() => emptyRefreshResult()).then(() => refreshPrices(true));
+    }
+    return priceRefreshInFlight;
+  }
+  const now = Date.now();
+  if (!force && now - lastPriceRefreshAttempt < PRICE_THROTTLE_MS) {
+    return Promise.resolve(emptyRefreshResult(PRICE_SOURCES.length));
+  }
+  lastPriceRefreshAttempt = now;
+  priceRefreshInFlightForced = force;
+  const run = doRefreshPrices(force).finally(() => {
+    if (priceRefreshInFlight === run) {
+      priceRefreshInFlight = null;
+      priceRefreshInFlightForced = false;
+    }
+  });
+  priceRefreshInFlight = run;
+  return run;
+}
+
+function maybeRefreshPrices(): void {
+  syncPriceCache();
+  void refreshPrices().catch(() => { /* 后台刷新失败不打断会话，旧缓存/种子仍可用 */ });
 }
 
 export function resolveRule(provider: string, model: string): PricingRule | undefined {
@@ -340,7 +913,7 @@ async function getRate(): Promise<number> {
 
 export default function (pi: ExtensionAPI) {
   rebuildRuleIndex();
-  refreshPricingFile();
+  maybeRefreshPrices();
 
   // ---- Initial fetch on load ----
   fetchRate().then((rate) => {
@@ -350,16 +923,26 @@ export default function (pi: ExtensionAPI) {
     lastFetchTime = Date.now();
   });
 
-  // ---- /cny command: toggle display ----
+  // ---- /cny command: toggle display or refresh prices ----
   pi.registerCommand("cny", {
-    description: "Toggle CNY cost display (/cny on|off)",
+    description: "Toggle CNY cost display or update prices (/cny on|off|update)",
     getArgumentCompletions: (prefix: string) => {
-      const options = ["on", "off"];
+      const options = ["on", "off", "update"];
       const filtered = options.filter((o) => o.startsWith(prefix));
       return filtered.length > 0 ? filtered.map((o) => ({ value: o, label: o })) : null;
     },
     handler: async (args, ctx) => {
       const arg = args.trim().toLowerCase();
+      if (arg === "update") {
+        try {
+          const result = await refreshPrices(true);
+          const failureNote = result.failed > 0 ? `，${result.failed} 个来源失败并保留旧价格` : "";
+          if (ctx.hasUI) ctx.ui.notify(`价格刷新完成：更新 ${result.updated}/${result.attempted} 个来源，缓存 ${result.rules} 条规则${failureNote}`, "info");
+        } catch (error) {
+          if (ctx.hasUI) ctx.ui.notify(`价格刷新失败：${error instanceof Error ? error.message : String(error)}`, "info");
+        }
+        return;
+      }
       showCny = arg === "off" ? false : arg === "on" ? true : !showCny;
 
       // Persist so the choice survives restarts
@@ -376,7 +959,7 @@ export default function (pi: ExtensionAPI) {
 
   // ---- Restore display preference on load/reload ----
   pi.on("session_start", async (_event, ctx) => {
-    refreshPricingFile();
+    maybeRefreshPrices();
     for (const entry of ctx.sessionManager.getEntries()) {
       if (entry.type === "custom" && entry.customType === STATE_ENTRY_TYPE) {
         // Default is off; only an explicit "show: true" restores "on"
@@ -386,8 +969,8 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("message_end", async (_event, ctx) => {
+    maybeRefreshPrices();
     if (!ctx.hasUI || !showCny) return;
-    refreshPricingFile();
 
     let directCny = 0; // 命中官方人民币规则的部分（直接计价）
     let usdTotal = 0; // 无规则部分：pi 目录价（USD），需换算
@@ -422,6 +1005,7 @@ export default function (pi: ExtensionAPI) {
         continue;
       }
 
+      if (!usage) continue;
       const rule = provider && model ? resolveRule(provider, model) : undefined;
       const cny = rule && ts !== undefined && !Number.isNaN(ts) ? priceCny(rule, usage, ts) : null;
       if (cny !== null) {
