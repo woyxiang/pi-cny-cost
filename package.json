@@ -1,0 +1,26 @@
+{
+  "name": "pi-cny-cost",
+  "version": "1.0.0",
+  "description": "Pi 编码代理会话人民币花费显示：国产模型按官方人民币单价直接计价（DeepSeek 峰谷、Qwen/GLM 阶梯、缓存分项、Xiaomi MiMo），无人民币价的模型按目录美元价×汇率回退",
+  "keywords": [
+    "pi-package",
+    "extension",
+    "cny",
+    "cost",
+    "pricing"
+  ],
+  "author": "woyxiang",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/woyxiang/pi-cny-cost.git"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "pi": {
+    "extensions": [
+      "./extensions/cny-cost.ts"
+    ]
+  }
+}
