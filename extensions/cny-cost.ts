@@ -1,4 +1,4 @@
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -115,7 +115,14 @@ interface UsageLike {
   reasoning?: number;
   cost?: { total?: number };
 }
-
+/** message_end 事件携带的当前消息（可能尚未持久化到 sessionManager）。 */
+interface CostMessage {
+  role?: string;
+  usage?: UsageLike;
+  provider?: string;
+  model?: string;
+  timestamp?: number;
+}
 // ========================= 运行时状态 =========================
 
 let cnyRate = FALLBACK_RATE;
@@ -951,6 +958,9 @@ export default function (pi: ExtensionAPI) {
       if (ctx.hasUI) {
         if (!showCny) {
           ctx.ui.setStatus("cny-cost", undefined);
+        } else {
+          // 打开时立即重算显示，否则要等下一条消息才出现 ¥
+          await refreshCnyStatus(ctx);
         }
         ctx.ui.notify(`CNY display ${showCny ? "on" : "off"}`, "info");
       }
@@ -966,15 +976,30 @@ export default function (pi: ExtensionAPI) {
         showCny = (entry.data as { show?: boolean } | undefined)?.show === true;
       }
     }
+    // 恢复已有会话时立即重算状态栏，不必等下一条消息
+    await refreshCnyStatus(ctx);
   });
 
-  pi.on("message_end", async (_event, ctx) => {
-    maybeRefreshPrices();
+  // ---- 状态栏刷新：扫描全部会话用量，可附带 message_end 事件携带的当前消息 ----
+  // pi 在扩展 emit message_end 之后才把当前消息持久化进 sessionManager，
+  // 只扫 entries 会漏掉最后一条消息（表现为会话无 ¥ 显示），因此用事件消息补计。
+  const refreshCnyStatus = async (ctx: ExtensionContext, current?: CostMessage): Promise<void> => {
     if (!ctx.hasUI || !showCny) return;
 
     let directCny = 0; // 命中官方人民币规则的部分（直接计价）
     let usdTotal = 0; // 无规则部分：pi 目录价（USD），需换算
 
+    const addUsage = (usage: UsageLike, provider: string | undefined, model: string | undefined, ts: number | undefined): void => {
+      const rule = provider && model ? resolveRule(provider, model) : undefined;
+      const cny = rule && ts !== undefined && !Number.isNaN(ts) ? priceCny(rule, usage, ts) : null;
+      if (cny !== null) {
+        directCny += cny;
+      } else {
+        usdTotal += usage.cost?.total ?? 0;
+      }
+    };
+
+    const persistedTs = new Set<number>();
     for (const entry of ctx.sessionManager.getEntries()) {
       let usage: UsageLike | undefined;
       let provider: string | undefined;
@@ -986,6 +1011,7 @@ export default function (pi: ExtensionAPI) {
         if (m.role !== "assistant" && m.role !== "toolResult") continue;
         if (!m.usage?.cost) continue;
         usage = m.usage;
+        if (m.timestamp !== undefined) persistedTs.add(m.timestamp);
         if (m.role === "assistant") {
           provider = m.provider;
           model = m.model;
@@ -1006,12 +1032,14 @@ export default function (pi: ExtensionAPI) {
       }
 
       if (!usage) continue;
-      const rule = provider && model ? resolveRule(provider, model) : undefined;
-      const cny = rule && ts !== undefined && !Number.isNaN(ts) ? priceCny(rule, usage, ts) : null;
-      if (cny !== null) {
-        directCny += cny;
-      } else {
-        usdTotal += usage?.cost?.total ?? 0;
+      addUsage(usage, provider, model, ts);
+    }
+
+    // 补计事件携带、尚未持久化的当前消息（已持久化则跳过，避免重复计费）
+    if (current?.usage?.cost && (current.role === "assistant" || current.role === "toolResult")) {
+      const ts = current.timestamp;
+      if (ts === undefined || !persistedTs.has(ts)) {
+        addUsage(current.usage, current.provider, current.model, ts);
       }
     }
 
@@ -1021,6 +1049,11 @@ export default function (pi: ExtensionAPI) {
     const cny = directCny + usdTotal * rate;
     const rateNote = usdTotal > 0 ? ` (汇率 ${rate.toFixed(4)})` : "";
     ctx.ui.setStatus("cny-cost", `${DIM}¥${cny.toFixed(3)}${rateNote}${RESET}`);
+  };
+
+  pi.on("message_end", async (event, ctx) => {
+    maybeRefreshPrices();
+    await refreshCnyStatus(ctx, event.message as CostMessage);
   });
 
   pi.on("session_shutdown", async (_event, ctx) => {
