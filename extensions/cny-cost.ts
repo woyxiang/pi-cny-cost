@@ -13,7 +13,7 @@ import * as path from "node:path";
  *      → 回退到 pi 目录价（USD）× 汇率。
  *
  * 定价数据来源：
- *   - 内置种子：DeepSeek、Qwen、Kimi、GLM、Xiaomi MiMo 官方人民币价格；
+ *   - 内置种子：DeepSeek、Qwen、Kimi、GLM、Xiaomi MiMo、MiniMax 官方人民币价格；
  *   - 内置抓取：后台每 24 小时按来源刷新官方价格页，也可执行 /cny update 立即刷新；
  *   - 自有缓存：~/.pi/agent/cny-cost/pricing.json，抓取失败保留旧规则，离线时使用种子规则。
  *
@@ -201,6 +201,14 @@ export const SEED_CNY_RULES: PricingRule[] = [
   {"provider": "xiaomi", "model": "mimo-v2.6-flash", "currency": "CNY", "variants": [{"tiers": [{"rates": {"input": 1, "output": 2, "cacheRead": 0.02, "cacheWrite": 0}}]}]},
   {"provider": "xiaomi", "model": "mimo-v2.6-pro", "currency": "CNY", "variants": [{"tiers": [{"rates": {"input": 3, "output": 6, "cacheRead": 0.025, "cacheWrite": 0}}]}]},
   {"provider": "xiaomi", "model": "mimo-v2.6-pro-ultraspeed", "currency": "CNY", "variants": [{"tiers": [{"rates": {"input": 30, "output": 60, "cacheRead": 0.25, "cacheWrite": 0}}]}]},
+  // —— MiniMax（官方人民币按量价；来源 platform.minimax.cn/docs/pricing/overview，2026-12）——
+  // 官方价格表只列「缓存读取」，缓存写入按 Anthropic 兼容口径 1.25 × 输入价计；优先服务（service_tier=priority）1.5 倍不收录。
+  {"provider": "minimax-cn", "model": "minimax-m4", "currency": "CNY", "aliases": ["MiniMax-M4"], "variants": [{"tiers": [{"rates": {"input": 5, "output": 20, "cacheRead": 0.3, "cacheWrite": 6.25}}]}]},
+  {"provider": "minimax-cn", "model": "minimax-m3.1-flash", "currency": "CNY", "aliases": ["MiniMax-M3.1-Flash"], "variants": [{"tiers": [{"rates": {"input": 1, "output": 4, "cacheRead": 0.1, "cacheWrite": 1.25}}]}]},
+  {"provider": "minimax-cn", "model": "minimax-m3", "currency": "CNY", "aliases": ["MiniMax-M3"], "variants": [{"tiers": [{"when": {"inputTokensAtMost": 512000}, "rates": {"input": 2.1, "output": 8.4, "cacheRead": 0.42, "cacheWrite": 2.625}}, {"when": {"inputTokensAbove": 512000}, "rates": {"input": 4.2, "output": 16.8, "cacheRead": 0.84, "cacheWrite": 5.25}}]}]},
+  // M2.7 / highspeed 已退出官方价格表，按 M3 同档折后价的 1× / 2× 收录
+  {"provider": "minimax-cn", "model": "minimax-m2.7", "currency": "CNY", "aliases": ["MiniMax-M2.7"], "variants": [{"tiers": [{"rates": {"input": 2.1, "output": 8.4, "cacheRead": 0.42, "cacheWrite": 2.625}}]}]},
+  {"provider": "minimax-cn", "model": "minimax-m2.7-highspeed", "currency": "CNY", "aliases": ["MiniMax-M2.7-highspeed"], "variants": [{"tiers": [{"rates": {"input": 4.2, "output": 16.8, "cacheRead": 0.84, "cacheWrite": 5.25}}]}]},
 ];
 
 // ========================= 官方价格页解析 =========================
@@ -578,12 +586,64 @@ export function parseAliyun(markdown: string): PricingRule[] {
   return tiersToRules("qwen", candidates);
 }
 
+/** MiniMax 折后单元格形如 `<del>4.20</del> 2.10`（原价划线 + 实际价），取实际价。 */
+function minimaxPriceCell(raw: string): number | null {
+  const direct = priceCell(raw);
+  if (direct !== null) return direct;
+  const numbers = cleanMarkdownCell(raw).match(/\d+(?:\.\d+)?/g);
+  return numbers && numbers.length > 0 ? priceCell(numbers[numbers.length - 1]!) : null;
+}
+
+/** 历史模型按输入长度分档：单元格形如「MiniMax-M3 ≤ 512k 输入 tokens 永久五折」。 */
+function minimaxTierWhen(raw: string): TierWhen | undefined {
+  const text = cleanMarkdownCell(raw).replace(/\s/g, "");
+  const atMost = text.match(/≤(\d+(?:\.\d+)?)([KM])/i);
+  if (atMost) return { inputTokensAtMost: scaledTokens(atMost[1]!, atMost[2]) };
+  const above = text.match(/(?:^|[^<>])>(\d+(?:\.\d+)?)([KM])/i);
+  return above ? { inputTokensAbove: scaledTokens(above[1]!, above[2]) } : undefined;
+}
+
+export function parseMinimax(html: string): PricingRule[] {
+  const start = html.search(/<section[^>]*id="models\/text"/i);
+  if (start < 0) return [];
+  const rest = html.slice(start);
+  const nextSection = rest.slice(1).search(/<section\b/i);
+  let section = nextSection >= 0 ? rest.slice(0, nextSection + 1) : rest;
+  // 「优先*」标签页按 1.5 倍计价，会话默认走标准档；即便标签 id 变化，同名档位也由 tiersToRules 先去重保留标准档
+  const priorityPanel = section.search(/id="panel-%E4%BC%98%E5%85%88/i);
+  if (priorityPanel >= 0) section = section.slice(0, priorityPanel);
+  const candidates: Array<{ model: string; tier: Tier }> = [];
+  for (const table of section.matchAll(/<table\b[^>]*>[\s\S]*?<\/table>/gi)) {
+    const grid = htmlTableGrid(table[0]!);
+    const headers = headerTitles(grid.headers).map(normalizeHeader);
+    const modelColumn = headers.findIndex((header) => header.includes("模型"));
+    const inputColumn = headers.findIndex((header) => header.includes("输入价格"));
+    const outputColumn = headers.findIndex((header) => header.includes("输出价格"));
+    const cacheReadColumn = headers.findIndex((header) => header.includes("缓存读取"));
+    if (modelColumn < 0 || inputColumn < 0 || outputColumn < 0) continue;
+    for (const row of grid.rows) {
+      const modelCell = row[modelColumn] ?? "";
+      const model = cleanMarkdownCell(modelCell).match(/(minimax-[a-z0-9._-]+)/i)?.[1]?.toLowerCase();
+      if (!model) continue;
+      const input = minimaxPriceCell(row[inputColumn] ?? "");
+      const output = minimaxPriceCell(row[outputColumn] ?? "");
+      if (input === null || output === null) continue;
+      const cacheRead = cacheReadColumn >= 0 ? minimaxPriceCell(row[cacheReadColumn] ?? "") : null;
+      const rates: Rates = { input, output, cacheWrite: input * 1.25 }; // 官方未列缓存写入，按输入价 1.25 倍计
+      if (cacheRead !== null) rates.cacheRead = cacheRead;
+      candidates.push({ model, tier: { when: minimaxTierWhen(modelCell), rates } });
+    }
+  }
+  return tiersToRules("minimax-cn", candidates);
+}
+
 const PRICE_SOURCES: PriceSourceDefinition[] = [
   { id: "deepseek", provider: "deepseek", url: "https://api-docs.deepseek.com/zh-cn/quick_start/pricing", minRules: 2, parse: parseDeepseek },
   { id: "qwen", provider: "qwen", url: "https://help.aliyun.com/zh/model-studio/billing-for-model-studio.md", minRules: 15, parse: parseAliyun },
   { id: "moonshot", provider: "moonshot", url: "https://platform.kimi.com/docs/pricing/chat", minRules: 3, parse: parseKimi },
   { id: "zai", provider: "zai", url: "https://docs.bigmodel.cn/cn/guide/start/pricing.md", minRules: 3, parse: parseZhipu },
   { id: "xiaomi", provider: "xiaomi", url: "https://mimo.mi.com/docs/zh-CN/price/pay-as-you-go", minRules: 2, parse: parseMimo },
+  { id: "minimax", provider: "minimax-cn", url: "https://platform.minimaxi.com/document/price", minRules: 2, parse: parseMinimax },
 ];
 
 let fileRules: PricingRule[] = [];
@@ -761,7 +821,7 @@ async function doRefreshPrices(force: boolean): Promise<PriceRefreshResult> {
   return result;
 }
 
-/** 后台刷新五源价格；force 同时绕过全局节流、逐源 TTL 和失败冷却。 */
+/** 后台刷新全部官方价格源；force 同时绕过全局节流、逐源 TTL 和失败冷却。 */
 export function refreshPrices(force = false): Promise<PriceRefreshResult> {
   if (priceRefreshInFlight) {
     if (force && !priceRefreshInFlightForced) {

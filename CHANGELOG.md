@@ -1,3 +1,9 @@
+## [1.2.0] - 2026-12-07
+
+- 新增 MiniMax 官方人民币价格源（`platform.minimaxi.com/document/price`）：解析语言模型表，取划线原价后的折后实际价，支持 M3 的 512k 输入阶梯
+- 内置 MiniMax 种子规则（M4、M3.1-Flash、M3、M2.7、M2.7-highspeed），覆盖 `minimax-cn` provider 的大小写模型 id（`MiniMax-M3.1-Flash` 等别名）
+- 缓存写入按输入价 1.25 倍计（官方价格表只列缓存读取）；优先服务（1.5 倍价）不收录
+
 ## [1.1.1] - 2026-12-05
 
 - 修复会话最后一条消息不显示 ¥ 的问题：pi 在 `message_end` 扩展 emit 之后才持久化当前消息，改为同时计入事件携带的消息（按时间戳去重，避免重复计费）
